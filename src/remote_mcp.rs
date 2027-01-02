@@ -724,10 +724,6 @@ impl RemoteMcp {
                     }
                     continue;
                 }
-                if !q.choices.is_empty() && !q.choices.contains(&answer.answer) {
-                    eprintln!("answer not in choices for {}; receipting rejected answer", q.id);
-                    continue;
-                }
                 let answer_row = answer;
                 let Ok(answer) = text(&answer_row.answer, MAX_TEXT) else {
                     eprintln!("invalid answer text for {}; receipting rejected answer", q.id);
@@ -1870,7 +1866,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_remote_answers_receipt_and_leave_valid_traffic_flowing() {
-        for bad in ["unknown", "choice", "empty", "overlong"] {
+        for bad in ["unknown", "empty", "overlong"] {
             let dir = tempfile::tempdir().unwrap();
             let (run, _) = runs(dir.path());
             let mcp = RemoteMcp::open(
@@ -1891,11 +1887,7 @@ mod tests {
                         Request::AskQuestion {
                             run_id: run.id.clone(),
                             text: format!("Question {i}?"),
-                            choices: if i == 0 && bad == "choice" {
-                                vec!["yes".into()]
-                            } else {
-                                vec![]
-                            },
+                            choices: vec![],
                         },
                     )
                     .await
@@ -1945,6 +1937,48 @@ mod tests {
                 .unwrap();
             assert_eq!(reply["question"]["answer"], "accepted");
         }
+    }
+
+    #[tokio::test]
+    async fn a_remote_answer_outside_the_choices_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _) = runs(dir.path());
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("s.sock"),
+            HerdrClient::new("missing", "demo"),
+        )
+        .unwrap();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let reply = mcp
+            .agent(
+                &token,
+                Request::AskQuestion {
+                    run_id: run.id.clone(),
+                    text: "Ship it?".into(),
+                    choices: vec!["yes".into()],
+                },
+            )
+            .await
+            .unwrap();
+        let answer = RemoteAnswer {
+            run_id: run.id.clone(),
+            question_id: reply["question"]["id"].as_str().unwrap().to_owned(),
+            answer: "after the release".into(),
+            batch_id: None,
+            note: None,
+            shared_note: None,
+        };
+        mcp.sync(&[], &[answer], 0).unwrap();
+        assert_eq!(
+            mcp.store.lock().unwrap().data.questions[0]
+                .answer
+                .as_deref(),
+            Some("after the release")
+        );
     }
 
     #[tokio::test]

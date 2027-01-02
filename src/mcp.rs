@@ -175,13 +175,13 @@ pub(crate) fn tools() -> Value {
             "description": "Ask the owner a question in Drover and wait for the answer. If the wait ends first, the question stays open: call drover_get_answer with the returned question_id.",
             "inputSchema": {"type": "object", "properties": {
                 "question": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT},
-                "choices": {"type": "array", "maxItems": MAX_CHOICES, "items": {"type": "string", "minLength": 1, "maxLength": MAX_CHOICE_CHARS}, "description": "Optional. When given, the owner picks one of these."},
+                "choices": {"type": "array", "maxItems": MAX_CHOICES, "items": {"type": "string", "minLength": 1, "maxLength": MAX_CHOICE_CHARS}, "description": "Optional suggestions. The owner may pick one or type another answer, so do not assume the answer is one of these."},
                 "wait_seconds": {"type": "integer", "description": format!("How long to wait for the answer. Default {DEFAULT_WAIT_SECS}, at most {MAX_WAIT_SECS}.")}
             }, "required": ["question"]}
         },
         {
             "name": "drover_ask_question_batch",
-            "description": format!("Submit 1–{MAX_BATCH_QUESTIONS} related questions together. Reuse request_id only for an exact retry. Recommendations are optional and require owner review. When choices are given, each must be unique with no surrounding whitespace, and a recommendation must be exactly one of them. Retrieve with drover_get_question_batch; unanswered questions remain pending."),
+            "description": format!("Submit 1–{MAX_BATCH_QUESTIONS} related questions together. Reuse request_id only for an exact retry. Recommendations are optional and require owner review. When choices are given, each must be unique with no surrounding whitespace, and a recommendation must be exactly one of them. Choices are suggestions: the owner may type another answer, so do not assume an answer is one of them. Retrieve with drover_get_question_batch; unanswered questions remain pending."),
             "inputSchema": {"type":"object","properties":{
                 "request_id":{"type":"string","pattern":format!("^[A-Za-z0-9_-]{{1,{MAX_REQUEST_ID_BYTES}}}$"),"minLength":1,"maxLength":MAX_REQUEST_ID_BYTES},
                 "questions":{"type":"array","minItems":1,"maxItems":MAX_BATCH_QUESTIONS,"items":{"type":"object","properties":{

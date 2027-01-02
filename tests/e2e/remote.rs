@@ -1015,7 +1015,7 @@ fn assert_remote_mcp_offline_replay(cli: &str) {
             &r.hub,
             &r.cookie,
             &format!("/api/questions/{qid}/answer"),
-            r#"{"answer":"blue"}"#
+            r#"{"answer":"teal, not either"}"#
         )
         .0,
         200
@@ -1035,7 +1035,7 @@ fn assert_remote_mcp_offline_replay(cli: &str) {
     });
     let mut mcp = bridge();
     let (error, answer) = mcp.tool("drover_get_answer", serde_json::json!({"question_id":qid}));
-    assert!(!error && answer.contains("blue"), "{answer}");
+    assert!(!error && answer.contains("teal, not either"), "{answer}");
     wait_until("delivery replay", || {
         questions(&r.hub, &r.cookie)[0]["status"] == "delivered"
     });
