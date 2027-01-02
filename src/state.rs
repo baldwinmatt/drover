@@ -824,6 +824,11 @@ pub enum QuestionStatus {
     Withdrawn,
 }
 
+/// Why a typed answer stays on the hub. It is about that answer, so the
+/// run-wide wake notes leave it in place.
+const HELD_FOR_OLD_SPOKE: &str =
+    "The spoke on this host is too old for an answer outside the choices; upgrade and restart it";
+
 /// What a run no longer needs answered.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -879,6 +884,20 @@ pub struct Question {
 }
 
 impl Question {
+    /// Take the hub's saved answer on an execution host.
+    pub(crate) fn save_answer(
+        &mut self,
+        answer: String,
+        note: Option<String>,
+        shared_note: Option<String>,
+    ) {
+        self.answer = Some(answer);
+        self.note = note;
+        self.shared_note = shared_note;
+        self.status = QuestionStatus::AnswerSaved;
+        self.answered_ms = Some(now_ms());
+    }
+
     /// The owner typed an answer instead of picking an offered choice.
     pub(crate) fn answered_in_own_words(&self) -> bool {
         !self.choices.is_empty()
@@ -3129,6 +3148,7 @@ impl Store {
                 && q.status == QuestionStatus::AnswerSaved
                 && q.wake_outcome.is_none()
                 && q.wake_wait.as_deref() != reason
+                && q.wake_wait.as_deref() != Some(HELD_FOR_OLD_SPOKE)
         }) {
             question.wake_wait = reason.map(str::to_owned);
             changed = true;
@@ -3138,6 +3158,23 @@ impl Store {
         }
         if let Err(error) = self.save() {
             eprintln!("could not save why a wake is waiting: {error:#}");
+        }
+    }
+
+    /// Mark, or unmark, saved answers as waiting for a spoke upgrade.
+    pub(crate) fn hold_for_old_spoke(&mut self, ids: &[String], held: bool) {
+        let mut changed = false;
+        for question in self.data.questions.iter_mut().filter(|q| {
+            ids.contains(&q.id) && (q.wake_wait.as_deref() == Some(HELD_FOR_OLD_SPOKE)) != held
+        }) {
+            question.wake_wait = held.then(|| HELD_FOR_OLD_SPOKE.to_owned());
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        if let Err(error) = self.save() {
+            eprintln!("could not save why an answer is held: {error:#}");
         }
     }
 

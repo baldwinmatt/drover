@@ -709,6 +709,11 @@ for line in sys.stdin:
         hub.sync_remote_host("linux", &link).await;
         let requests = std::fs::read_to_string(&log).unwrap();
         assert_eq!(requests.contains("after the release"), sent, "{requests}");
+        // The wake loop's run-wide note must not erase the reason.
+        hub.store
+            .lock()
+            .unwrap()
+            .note_wake_wait(&question.run_id, None);
         let held = hub
             .store
             .lock()

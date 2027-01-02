@@ -95,7 +95,7 @@ document.addEventListener('click', (e) => {
     const id=t.dataset.confirmQuestionDismissal;
     return act(async()=>{await post('/questions/'+encodeURIComponent(id)+'/dismiss',{});dismissingQuestion=null;},'Dismiss refused','dismiss-question:'+id);
   }
-  if((t=c('[data-batch-recommended]'))) {const id=t.dataset.batchRecommended,draft=batchDraft(id);for(const q of D.questions.filter(q=>q.batch_id===id && q.status==='waiting' && q.recommendation!=null)) {draft.answers[q.id]=q.recommendation;delete drafts['batch-answer:'+q.id];delete drafts['batch-own:'+q.id];}persistBatchDrafts();return render();}
+  if((t=c('[data-batch-recommended]'))) {const id=t.dataset.batchRecommended,draft=batchDraft(id);for(const q of D.questions.filter(q=>q.batch_id===id && q.status==='waiting' && q.recommendation!=null)) {draft.answers[q.id]=q.recommendation;clearQuestionDrafts(q.id);}persistBatchDrafts();return render();}
   if(c('[data-check-batch]'))return refresh(true);
   if((t=c('[data-batch-retry]'))) return submitBatch(t.dataset.batchRetry);
   if((t=c('[data-batch-review]'))) {const id=t.dataset.batchReview,draft=batchDraft(id);if(draft.pending&&!draft.checked_missing)return;delete draft.pending;delete draft.checked_missing;draft.version=D.batches.find(b=>b.id===id).version;persistBatchDrafts();return render();}

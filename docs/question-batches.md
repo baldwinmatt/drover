@@ -127,10 +127,6 @@ Remote question batch events must fit half the existing 256 KiB sync page.
 
 The grouped owner form offers Take recommended, overrides, unanswered fields,
 individual notes and a shared note. Recommendations only prefill explicit values.
-
-Choices are suggestions, for single questions and batches: the owner may type any
-other answer up to the answer length limit, so a reader of an answer must not
-assume it is one of them. A recommendation must still be one of the choices.
 Tab-scoped session storage retains drafts and exact pending submission payloads
 across reload. Refresh retains focus/caret/scroll through existing render logic.
 An owner must explicitly review a newer batch version before submitting an older
@@ -143,6 +139,10 @@ and the reviewed batch version is unchanged. A stale version requires owner revi
 unknown or incomplete reads never permit replay. The attention queue
 shows one grouped item per pending batch using the workstream priority rule.
 Native approvals are unchanged.
+
+Choices are suggestions, for single questions and batches: the owner may type any
+other answer up to the answer length limit, so a reader of an answer must not
+assume it is one of them. A recommendation must still be one of the choices.
 
 ## Withdrawing
 
