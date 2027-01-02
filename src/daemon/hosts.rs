@@ -551,6 +551,18 @@ impl Hub {
                     .cancel_wait(&event.run_id, wait_id);
                 (request_id, to_reply(receipt))
             }
+            RemotePayload::Withdraw { request_id, target } => {
+                let questions = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .withdraw_questions(&event.run_id, target);
+                self.answered.notify_waiters();
+                (
+                    request_id,
+                    to_reply(questions.map(|questions| serde_json::json!({"questions":questions}))),
+                )
+            }
             _ => return None,
         };
         Some(RelayReply {

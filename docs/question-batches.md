@@ -144,6 +144,21 @@ unknown or incomplete reads never permit replay. The attention queue
 shows one grouped item per pending batch using the workstream priority rule.
 Native approvals are unchanged.
 
+## Withdrawing
+
+A run can withdraw its own question (`question_id`) or batch (`batch_id`) with
+`drover_withdraw_question`. Waiting questions become **Withdrawn by the agent**:
+they leave Needs you, keep their text, refuse later answers and are never woken.
+They no longer hold up auto-close or deletion.
+
+An answered question is not withdrawn. Its saved answer and notes are returned by
+the call and delivered like any retrieved answer, so in a partly answered batch
+only the rest are withdrawn. A batch that loses a question advances its version,
+so an older draft must be reviewed again. Repeating a withdrawal is safe.
+
+For a spoke run the hub decides, because only it knows every saved answer. While
+the hub is unreachable the call fails and says so; nothing is queued.
+
 ## Integration seams
 
 Deletion ticket 18 and Settings ticket 22 are integrated at the new source pin.

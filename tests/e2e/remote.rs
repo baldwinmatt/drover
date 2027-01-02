@@ -1105,6 +1105,53 @@ fn a_spoke_run_claims_work_through_the_hub_and_offline_is_unknown_not_nobody() {
 }
 
 #[test]
+fn a_spoke_run_withdraws_its_question_through_the_hub() {
+    let r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
+    let ws = workstream(&r.hub, &r.cookie);
+    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("remote ready", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "running"
+    });
+    let config = r._dir.path().join("spoke/mcp").join(format!("{id}.json"));
+    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    let (error, text) = mcp.tool(
+        "drover_ask_question",
+        serde_json::json!({"question":"Still needed?","wait_seconds":0}),
+    );
+    assert!(!error, "{text}");
+    wait_until("question on the hub", || {
+        !questions(&r.hub, &r.cookie).as_array().unwrap().is_empty()
+    });
+    let qid = questions(&r.hub, &r.cookie)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let withdraw = serde_json::json!({"question_id":qid});
+    let mut answer = String::new();
+    // The spoke learns that the hub takes withdrawals from its first sync.
+    wait_until("relayed withdrawal", || {
+        let (error, text) = mcp.tool("drover_withdraw_question", withdraw.clone());
+        answer = text;
+        !error
+    });
+    assert!(answer.starts_with("1 question(s)"), "{answer}");
+    assert_eq!(questions(&r.hub, &r.cookie)[0]["status"], "withdrawn");
+    let (status, body) = post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/questions/{qid}/answer"),
+        r#"{"answer":"yes"}"#,
+    );
+    assert_eq!(status, 400);
+    assert!(body.to_string().contains("withdrew"), "{body}");
+    let (_, text) = mcp.tool("drover_get_answer", serde_json::json!({"question_id":qid}));
+    assert!(text.contains("You withdrew"), "{text}");
+    assert_eq!(count(&r.spoke_log, "agent prompt"), 0);
+}
+
+#[test]
 fn remote_sync_progresses_after_large_answer_history_and_event_backlog() {
     let mut r = remote(&[]);
     let mut snapshot = json(launched_snapshot());

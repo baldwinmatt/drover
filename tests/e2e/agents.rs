@@ -207,6 +207,7 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
             "drover_ask_question",
             "drover_ask_question_batch",
             "drover_get_question_batch",
+            "drover_withdraw_question",
             "drover_get_answer"
         ]
     );
@@ -288,6 +289,76 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
     assert_eq!(st, 200);
     assert_eq!(json(&b)["question"]["answer"], "mongo");
     assert_eq!(json(&b)["question"]["status"], "delivered");
+}
+
+#[test]
+fn an_agent_withdraws_a_question_and_gets_any_saved_answer_instead() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run_id = v["run"]["id"].as_str().unwrap().to_string();
+    let cfg = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(format!("state/mcp/{run_id}.json"));
+    let mut mcp = McpClient::from_config(cfg.to_str().unwrap());
+    let ask = |mcp: &mut McpClient, text: &str| {
+        let question = serde_json::json!({"question":text,"wait_seconds":0});
+        assert!(!mcp.tool("drover_ask_question", question).0);
+        questions(&h, &cookie)[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let answer = |id: &str| {
+        let host = format!("127.0.0.1:{}", h.port);
+        let path = format!("/api/questions/{id}/answer");
+        req(
+            h.port,
+            "POST",
+            &path,
+            &host,
+            Some(&cookie),
+            Some(r#"{"answer":"yes"}"#),
+        )
+    };
+
+    let unwanted = ask(&mut mcp, "Still needed?");
+    let (error, text) = mcp.tool(
+        "drover_withdraw_question",
+        serde_json::json!({"question_id":unwanted}),
+    );
+    assert!(!error && text.starts_with("1 question(s)"), "{text}");
+    let shown = questions(&h, &cookie)[0].clone();
+    assert_eq!(shown["status"], "withdrawn");
+    assert_eq!(shown["text"], "Still needed?");
+    let (status, _, body) = answer(&unwanted);
+    assert_eq!(status, 400);
+    assert!(body.contains("withdrew"), "{body}");
+    let (_, text) = mcp.tool(
+        "drover_get_answer",
+        serde_json::json!({"question_id":unwanted}),
+    );
+    assert!(text.contains("You withdrew"), "{text}");
+
+    let answered = ask(&mut mcp, "Ship it?");
+    assert_eq!(answer(&answered).0, 200);
+    let (error, text) = mcp.tool(
+        "drover_withdraw_question",
+        serde_json::json!({"question_id":answered}),
+    );
+    assert!(!error && text.contains("yes"), "{text}");
+    poll_until_eq(
+        "the returned answer to be delivered",
+        || questions(&h, &cookie)[0]["status"].clone(),
+        "delivered",
+    );
+
+    let (error, text) = mcp.tool("drover_withdraw_question", serde_json::json!({}));
+    assert!(error && text.contains("exactly one"), "{text}");
 }
 
 #[test]

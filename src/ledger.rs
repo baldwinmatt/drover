@@ -940,10 +940,13 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             ));
         }
         if o.is_some_and(|o| o.status != q.status) {
-            use crate::state::QuestionStatus::{AnswerSaved, Delivered, Dismissed, Waiting};
+            use crate::state::QuestionStatus::{
+                AnswerSaved, Delivered, Dismissed, Waiting, Withdrawn,
+            };
             let (kind, actor) = match q.status {
                 Delivered => ("answer_delivered", "drover"),
                 Dismissed => ("question_dismissed", "owner"),
+                Withdrawn => ("question_withdrawn", "agent"),
                 Waiting | AnswerSaved => continue,
             };
             out.push(event(

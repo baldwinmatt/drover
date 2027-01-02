@@ -51,6 +51,7 @@ A submitted wake is not delivery confirmation: **Delivered** means the MCP answe
 | `drover_ask_question` | Ask the owner one question | above |
 | `drover_ask_question_batch`, `drover_get_question_batch` | Ask several structured questions and read the answers | [Question batches](question-batches.md) |
 | `drover_get_answer` | Retrieve a saved answer by question ID | above |
+| `drover_withdraw_question` | Withdraw a question or batch the run no longer needs answered | [Withdrawing](question-batches.md#withdrawing) |
 | `drover_report_artifact`, `drover_report_push` | Report documents, PRs, links and pushes | [Artifacts](artifacts.md) |
 
 ## Trust dialog

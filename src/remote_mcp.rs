@@ -3,7 +3,9 @@
 use crate::daemon::Request;
 use crate::herdr::{HerdrClient, HerdrError};
 use crate::state::TurnMark;
-use crate::state::{InputOutcome, Question, QuestionStatus, Run, RunStatus, MAX_TEXT};
+use crate::state::{
+    InputOutcome, Question, QuestionStatus, Run, RunStatus, WithdrawTarget, MAX_TEXT,
+};
 use crate::work::WorkIntent;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -88,6 +90,12 @@ pub enum RemotePayload {
         request_id: String,
         wait_id: String,
     },
+    /// A `drover_withdraw_question` call, relayed like [`Self::Work`]: only the
+    /// hub knows every saved answer.
+    Withdraw {
+        request_id: String,
+        target: WithdrawTarget,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteAnswer {
@@ -108,7 +116,8 @@ impl RemotePayload {
             Self::Work { request_id, .. }
             | Self::Message { request_id, .. }
             | Self::Wait { request_id, .. }
-            | Self::CancelWait { request_id, .. } => Some(request_id),
+            | Self::CancelWait { request_id, .. }
+            | Self::Withdraw { request_id, .. } => Some(request_id),
             _ => None,
         }
     }
@@ -124,6 +133,8 @@ pub struct HubRelays {
     pub messages: bool,
     #[serde(default, rename = "relays_waits")]
     pub waits: bool,
+    #[serde(default, rename = "relays_withdrawals")]
+    pub withdrawals: bool,
 }
 
 /// The hub's answer to one relayed call: a `drover_work` report or a message
@@ -142,6 +153,9 @@ const WAIT_UNSENT: &str = "The hub cannot take waits from this host yet; nothing
 const WAIT_UNKNOWN: &str = "The hub has not answered, so the wait may or may not be registered. Call again: an identical wait for a run is not registered twice.";
 const CANCEL_UNKNOWN: &str =
     "The hub has not answered, so the wait may or may not be cancelled. Call again.";
+const WITHDRAW_UNSENT: &str =
+    "The hub cannot take withdrawals from this host yet; nothing was withdrawn.";
+const WITHDRAW_UNKNOWN: &str = "The hub has not answered, so the question may or may not be withdrawn. Call again: withdrawing twice is safe, and a saved answer is returned.";
 const WORK_UNRECORDED: &str =
     "Your claim or release may not be recorded; call again once the hub answers.";
 /// A page stays comfortably below the spoke's one MiB frame limit, even
@@ -776,6 +790,7 @@ impl RemoteMcp {
         if before.work && !relays.work
             || before.messages && !relays.messages
             || before.waits && !relays.waits
+            || before.withdrawals && !relays.withdrawals
         {
             self.store.lock().unwrap().edit(drop_relayed_events)?;
         }
@@ -889,6 +904,45 @@ impl RemoteMcp {
         }
     }
 
+    async fn withdraw(&self, run_id: &str, target: WithdrawTarget) -> Result<Value> {
+        ensure!(self.hub_relays.lock().unwrap().withdrawals, WITHDRAW_UNSENT);
+        let answer = self
+            .relay(run_id, |request_id| RemotePayload::Withdraw {
+                request_id,
+                target,
+            })
+            .await?;
+        let reply = answer
+            .context(WITHDRAW_UNKNOWN)?
+            .map_err(anyhow::Error::msg)?;
+        let hub: Vec<Question> = serde_json::from_value(reply["questions"].clone())?;
+        let questions = self.store.lock().unwrap().edit(|d| {
+            hub.iter()
+                .map(|settled| {
+                    let q = d
+                        .questions
+                        .iter_mut()
+                        .find(|q| q.id == settled.id && q.run_id == run_id)
+                        .context("the hub settled another question")?;
+                    if q.answer.is_none() {
+                        if settled.answer.is_some() {
+                            q.answer = settled.answer.clone();
+                            q.note = settled.note.clone();
+                            q.shared_note = settled.shared_note.clone();
+                            q.answered_ms = settled.answered_ms;
+                            q.status = QuestionStatus::AnswerSaved;
+                        } else {
+                            q.status = settled.status;
+                        }
+                    }
+                    Ok(q.clone())
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        self.answered.notify_waiters();
+        Ok(json!({"ok":true,"questions":questions}))
+    }
+
     pub async fn agent(&self, token: &str, mut request: Request) -> Result<Value> {
         let operation = serde_json::to_value(&request)?;
         let name = operation
@@ -908,7 +962,8 @@ impl RemoteMcp {
                 "work",
                 "send_message",
                 "wait",
-                "cancel_wait"
+                "cancel_wait",
+                "withdraw"
             ]
             .contains(&name),
             "this capability does not authorize owner operations"
@@ -1147,6 +1202,7 @@ impl RemoteMcp {
                 })?;
                 Ok(json!({"ok":true,"queued":true,"view":view}))
             }
+            Request::Withdraw { target, .. } => self.withdraw(&run_id, target).await,
             Request::GetQuestionBatch { batch_id, .. } => {
                 let view = batch_view(&self.store.lock().unwrap().data, &run_id, &batch_id)?;
                 Ok(json!({"ok":true,"view":view}))
@@ -1173,7 +1229,7 @@ impl RemoteMcp {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     let q = question(&self.store.lock().unwrap().data, &run_id, &question_id)?;
-                    if q.answer.is_some() || tokio::time::Instant::now() >= end {
+                    if q.status != QuestionStatus::Waiting || tokio::time::Instant::now() >= end {
                         return Ok(json!({"ok":true,"question":q}));
                     }
                     tokio::select! {_=notified=>{},_=tokio::time::sleep_until(end)=>{}}
@@ -1937,6 +1993,77 @@ mod tests {
                 .unwrap();
             assert_eq!(reply["question"]["answer"], "accepted");
         }
+    }
+
+    #[tokio::test]
+    async fn a_relayed_withdrawal_returns_an_answer_this_host_has_not_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _) = runs(dir.path());
+        let mcp = Arc::new(
+            RemoteMcp::open(
+                dir.path(),
+                &dir.path().join("s.sock"),
+                HerdrClient::new("missing", "demo"),
+            )
+            .unwrap(),
+        );
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let asked = mcp
+            .agent(
+                &token,
+                Request::AskQuestion {
+                    run_id: run.id.clone(),
+                    text: "Ship it?".into(),
+                    choices: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let mut settled: Question = serde_json::from_value(asked["question"].clone()).unwrap();
+        let relays = HubRelays {
+            withdrawals: true,
+            ..HubRelays::default()
+        };
+        mcp.hub_relay(relays, vec![]).unwrap();
+        let withdrawal = tokio::spawn({
+            let (mcp, token) = (mcp.clone(), token.clone());
+            let request = Request::Withdraw {
+                run_id: run.id.clone(),
+                target: WithdrawTarget::Question(settled.id.clone()),
+            };
+            async move { mcp.agent(&token, request).await }
+        });
+        let request_id = loop {
+            let queued = mcp.sync(&[], &[], 0).unwrap().events;
+            if let Some(id) = queued.iter().find_map(|e| e.payload.relay_id()) {
+                break id.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        settled.answer = Some("yes".into());
+        settled.status = QuestionStatus::AnswerSaved;
+        mcp.hub_relay(
+            relays,
+            vec![RelayReply {
+                request_id,
+                outcome: Ok(json!({"questions":[settled]})),
+            }],
+        )
+        .unwrap();
+        let reply = withdrawal.await.unwrap().unwrap();
+        assert_eq!(reply["questions"][0]["answer"], "yes");
+        mcp.agent(
+            &token,
+            Request::AckDelivery {
+                run_id: run.id.clone(),
+                question_id: settled.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

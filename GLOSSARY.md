@@ -41,7 +41,7 @@ A project-scoped template for starting agent runs with reusable instructions and
 The owner's view of items awaiting a response or acknowledgment. Items that block an agent on the owner come first and finished agents last; priority, then age, orders each group.
 
 **Agent question**  
-A structured request for owner input associated with an agent run. The run can retrieve the answer by question ID.
+A structured request for owner input associated with an agent run. The run can retrieve the answer by question ID, or withdraw the question while it is unanswered.
 
 **Owner prompt**  
 A follow-up instruction the owner sends to an existing agent run. It waits in that run's queue until the run is idle, and only the owner can originate one.
