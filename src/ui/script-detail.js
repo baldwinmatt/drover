@@ -27,11 +27,12 @@ const batchDraftStorage='drover.question-batch-drafts.v1';
 let batchDrafts={};const batchBusy=new Set();
 try {const saved=JSON.parse(sessionStorage.getItem(batchDraftStorage)||'{}');if(saved&&typeof saved==='object'&&!Array.isArray(saved))batchDrafts=saved;} catch {}
 function persistBatchDrafts() {try {sessionStorage.setItem(batchDraftStorage,JSON.stringify(batchDrafts));} catch {}}
+function clearQuestionDrafts(qid) {for(const key of ['batch-answer','batch-own','batch-note']) delete drafts[key+':'+qid];}
 function pruneBatchDrafts() {
   let changed=false;
   for(const id of Object.keys(batchDrafts)) if(!D.batches.some(b=>b.id===id)) {
     const draft=batchDrafts[id];if(draft.pending)settleMutation(draft.pending.request_id,true);
-    for(const qid of new Set([...Object.keys(draft.answers??{}),...Object.keys(draft.notes??{})])) {delete drafts['batch-answer:'+qid];delete drafts['batch-own:'+qid];delete drafts['batch-note:'+qid];}
+    for(const qid of new Set([...Object.keys(draft.answers??{}),...Object.keys(draft.notes??{})])) clearQuestionDrafts(qid);
     delete drafts['batch-shared:'+id];delete batchDrafts[id];changed=true;
   }
   if(changed)persistBatchDrafts();
@@ -50,7 +51,7 @@ function batchSubmissionValue(value) {
 function finishBatchSubmission(id,draft,payload) {
   settleMutation(payload.request_id,true);
   if(draft.pending?.request_id!==payload.request_id)return;
-  for(const a of payload.answers){delete draft.answers[a.question_id];delete draft.notes[a.question_id];delete drafts['batch-answer:'+a.question_id];delete drafts['batch-own:'+a.question_id];delete drafts['batch-note:'+a.question_id];}
+  for(const a of payload.answers){delete draft.answers[a.question_id];delete draft.notes[a.question_id];clearQuestionDrafts(a.question_id);}
   draft.shared='';delete drafts['batch-shared:'+id];delete draft.pending;delete draft.checked_missing;draft.version=payload.version+1;persistBatchDrafts();
 }
 function reconcileBatchSubmissions() {

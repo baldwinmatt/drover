@@ -340,10 +340,9 @@ impl Hub {
             }
         }
         let binding = format!("{spoke}:{session}");
-        let (mut answers, own_words, after) = {
+        let (candidates, after) = {
             let store = self.store.lock().unwrap();
-            let mut answers = Vec::new();
-            let mut own_words = std::collections::BTreeMap::new();
+            let mut candidates = Vec::new();
             for q in &store.data.questions {
                 if store
                     .data
@@ -369,28 +368,20 @@ impl Hub {
                         && r.herdr_target.as_ref() == Some(&target)
                 });
                 let Some(run) = run else { continue };
-                if q.answered_in_own_words() {
-                    own_words.insert(q.id.clone(), run.id.clone());
-                }
-                answers.push(crate::remote_mcp::RemoteAnswer {
-                    run_id: run.id.clone(),
-                    question_id: q.id.clone(),
-                    note: q.note.clone(),
-                    shared_note: q.shared_note.clone(),
-                    batch_id: q.batch_id.clone(),
-                    answer,
-                });
-                if answers.len() > crate::remote_mcp::SYNC_ITEMS
-                    || serde_json::to_vec(&answers).unwrap().len()
-                        > crate::remote_mcp::SYNC_BYTES / 2
-                {
-                    answers.pop();
-                    break;
-                }
+                candidates.push((
+                    crate::remote_mcp::RemoteAnswer {
+                        run_id: run.id.clone(),
+                        question_id: q.id.clone(),
+                        note: q.note.clone(),
+                        shared_note: q.shared_note.clone(),
+                        batch_id: q.batch_id.clone(),
+                        answer,
+                    },
+                    q.answered_in_own_words(),
+                ));
             }
             (
-                answers,
-                own_words,
+                candidates,
                 store
                     .data
                     .remote_sync_cursors
@@ -399,17 +390,36 @@ impl Hub {
                     .unwrap_or(0),
             )
         };
-        if !own_words.is_empty() {
-            let takes_them = link.spoke_offers(crate::spoke::OWN_WORDS_ANSWERS).await;
-            if !takes_them {
-                answers.retain(|answer| !own_words.contains_key(&answer.question_id));
+        // A spoke without the capability drops a typed answer yet receipts it,
+        // so ask before sending one.
+        let typed: Vec<_> = candidates
+            .iter()
+            .filter(|(_, typed)| *typed)
+            .map(|(answer, _)| answer.question_id.clone())
+            .collect();
+        let takes_typed = if typed.is_empty() {
+            None
+        } else {
+            link.spoke_offers(crate::spoke::OWN_WORDS_ANSWERS).await
+        };
+        if let Some(takes_typed) = takes_typed {
+            self.store
+                .lock()
+                .unwrap()
+                .hold_for_old_spoke(&typed, !takes_typed);
+        }
+        let mut answers = Vec::new();
+        // Held answers stay out of the page so they cannot fill it.
+        for (answer, typed) in candidates {
+            if typed && takes_typed != Some(true) {
+                continue;
             }
-            let held = (!takes_them).then_some(
-                "The spoke on this host is too old for an answer outside the choices; upgrade and restart it",
-            );
-            let mut store = self.store.lock().unwrap();
-            for run_id in own_words.values() {
-                store.note_wake_wait(run_id, held);
+            answers.push(answer);
+            if answers.len() > crate::remote_mcp::SYNC_ITEMS
+                || serde_json::to_vec(&answers).unwrap().len() > crate::remote_mcp::SYNC_BYTES / 2
+            {
+                answers.pop();
+                break;
             }
         }
         let page = match link

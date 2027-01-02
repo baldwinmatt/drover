@@ -1100,11 +1100,12 @@ impl Link {
             .map(|data| peer_build(&data))
     }
 
-    /// Whether a fresh Hello names this capability; `false` if unreachable.
-    pub async fn spoke_offers(&self, capability: &str) -> bool {
-        self.call(SpokeRequest::Hello, false, HELLO_TIMEOUT)
-            .await
-            .is_ok_and(|data| peer_capabilities(&data).iter().any(|n| n == capability))
+    /// Whether a fresh Hello names this capability; `None` if unreachable.
+    pub async fn spoke_offers(&self, capability: &str) -> Option<bool> {
+        let hello = self.call(SpokeRequest::Hello, false, HELLO_TIMEOUT).await;
+        hello
+            .ok()
+            .map(|data| peer_capabilities(&data).iter().any(|n| n == capability))
     }
 
     /// The protocol in the last Hello this hub accepted from the spoke it is

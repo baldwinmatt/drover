@@ -752,11 +752,7 @@ impl RemoteMcp {
                     eprintln!("invalid answer note for {}; receipting rejected answer", q.id);
                     continue;
                 }
-                q.note = answer_row.note.clone();
-                q.shared_note = answer_row.shared_note.clone();
-                q.answer = Some(answer);
-                q.status = QuestionStatus::AnswerSaved;
-                q.answered_ms = Some(crate::state::now_ms());
+                q.save_answer(answer, answer_row.note.clone(), answer_row.shared_note.clone());
             }
             d.outbox.retain(|e| !acks.contains(&e.id));
             let mut result = RemoteSync {
@@ -925,14 +921,13 @@ impl RemoteMcp {
                         .find(|q| q.id == settled.id && q.run_id == run_id)
                         .context("the hub settled another question")?;
                     if q.answer.is_none() {
-                        if settled.answer.is_some() {
-                            q.answer = settled.answer.clone();
-                            q.note = settled.note.clone();
-                            q.shared_note = settled.shared_note.clone();
-                            q.answered_ms = settled.answered_ms;
-                            q.status = QuestionStatus::AnswerSaved;
-                        } else {
-                            q.status = settled.status;
+                        match &settled.answer {
+                            Some(answer) => q.save_answer(
+                                answer.clone(),
+                                settled.note.clone(),
+                                settled.shared_note.clone(),
+                            ),
+                            None => q.status = settled.status,
                         }
                     }
                     Ok(q.clone())
