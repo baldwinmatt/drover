@@ -506,6 +506,11 @@ pub enum Request {
         run_id: String,
         batch_id: String,
     },
+    /// Agent: withdraw a question or batch this run no longer needs answered.
+    Withdraw {
+        run_id: String,
+        target: crate::state::WithdrawTarget,
+    },
     AnswerQuestionBatch {
         batch_id: String,
         submission: crate::state::BatchSubmission,

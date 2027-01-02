@@ -1156,6 +1156,7 @@ impl Link {
                         work: true,
                         messages: true,
                         waits: true,
+                        withdrawals: true,
                     },
                     relay_replies,
                 },

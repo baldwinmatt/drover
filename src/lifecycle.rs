@@ -270,7 +270,7 @@ impl StateData {
                 } else if self
                     .questions
                     .iter()
-                    .any(|q| q.run_id == r.id && q.status != QuestionStatus::Delivered)
+                    .any(|q| q.run_id == r.id && q.status.awaits_follow_up())
                 {
                     Some("Answer pending questions and deliver saved answers")
                 } else {

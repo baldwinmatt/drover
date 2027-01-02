@@ -1,6 +1,6 @@
 //! Durable auto-close decisions. Native input remains owned by run_controls.
 use crate::run_controls::{Attempt, Capability, Identity, Outcome};
-use crate::state::{QuestionStatus, Run, RunStatus, StateData};
+use crate::state::{Run, RunStatus, StateData};
 use serde::{Deserialize, Serialize};
 
 pub const GRACE_MS: u64 = 60_000;
@@ -108,7 +108,7 @@ pub fn evaluate(
         !data
             .questions
             .iter()
-            .any(|q| q.run_id == run.id && q.status != QuestionStatus::Delivered),
+            .any(|q| q.run_id == run.id && q.status.awaits_follow_up()),
         "A question or saved answer still needs follow-up",
     );
     rule(
@@ -495,6 +495,7 @@ impl crate::state::Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::QuestionStatus;
     fn eligible() -> Evaluation {
         Evaluation {
             activity_revision: "test".into(),

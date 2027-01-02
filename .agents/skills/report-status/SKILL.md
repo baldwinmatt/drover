@@ -44,7 +44,7 @@ When the tool accepts them, also send the same parts as `doing`, `next` and `blo
 
 ## Blocked: also ask
 
-When the owner's answer unblocks you, send the blocked report first and then call `drover_ask_question` (with `choices` when the answer is a pick; the owner may still type something else). If the wait ends first, the question stays open; fetch it later with `drover_get_answer`. Put the decision in the question, not in the status line. If only something outside the owner's reach blocks you, report it with `blocked:` and no question.
+When the owner's answer unblocks you, send the blocked report first and then call `drover_ask_question` (with `choices` when the answer is a pick; the owner may still type something else). If the wait ends first, the question stays open; fetch it later with `drover_get_answer`. Put the decision in the question, not in the status line. If the answer stops mattering, withdraw the question with `drover_withdraw_question`. If only something outside the owner's reach blocks you, report it with `blocked:` and no question.
 
 ## Never include
 

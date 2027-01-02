@@ -812,7 +812,8 @@ pub struct HostRecord {
 
 /// `waiting` → `answer_saved` → `delivered`. A saved answer stays available
 /// by question ID until Drover confirms the agent received it. The owner can
-/// dismiss a waiting or undelivered question.
+/// dismiss a waiting or undelivered question. The asking run can withdraw a
+/// waiting one; an answered question is never withdrawn.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionStatus {
@@ -820,11 +821,25 @@ pub enum QuestionStatus {
     AnswerSaved,
     Delivered,
     Dismissed,
+    Withdrawn,
+}
+
+/// What a run no longer needs answered.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WithdrawTarget {
+    Question(String),
+    Batch(String),
 }
 
 impl QuestionStatus {
     pub fn is_open(self) -> bool {
         matches!(self, Self::Waiting | Self::AnswerSaved)
+    }
+
+    /// Whether the question still holds up archiving its records or closing its run.
+    pub(crate) fn awaits_follow_up(self) -> bool {
+        !matches!(self, Self::Delivered | Self::Withdrawn)
     }
 }
 
@@ -2983,6 +2998,15 @@ impl Store {
             return self.question_batch(&batch.run_id, batch_id);
         }
         anyhow::ensure!(
+            !submission.answers.iter().any(|answer| {
+                batch.question_ids.contains(&answer.question_id)
+                    && self
+                        .question(&answer.question_id)
+                        .is_some_and(|q| q.status == QuestionStatus::Withdrawn)
+            }),
+            "the agent withdrew a question you answered; nothing was saved"
+        );
+        anyhow::ensure!(
             submission.version == batch.version,
             "batch changed; refresh and review before submitting"
         );
@@ -3170,6 +3194,9 @@ impl Store {
         if q.status == QuestionStatus::Dismissed && q.answer.is_none() {
             bail!("question was dismissed; answer not saved");
         }
+        if q.status == QuestionStatus::Withdrawn {
+            bail!("the agent withdrew this question; answer not saved");
+        }
         anyhow::ensure!(
             q.batch_id.is_none(),
             "answer this question through its reviewed batch"
@@ -3199,7 +3226,10 @@ impl Store {
             .position(|q| q.id == id)
             .context("unknown question")?;
         let previous = self.data.questions[index].clone();
-        if previous.status == QuestionStatus::Dismissed {
+        if matches!(
+            previous.status,
+            QuestionStatus::Dismissed | QuestionStatus::Withdrawn
+        ) {
             return Ok(previous);
         }
         anyhow::ensure!(previous.status.is_open(), "question was already delivered");
@@ -3230,9 +3260,11 @@ impl Store {
             .collect();
         if open.is_empty() {
             anyhow::ensure!(
-                ids.iter().any(|id| self
-                    .question(id)
-                    .is_some_and(|q| q.status == QuestionStatus::Dismissed)),
+                ids.iter()
+                    .any(|id| self.question(id).is_some_and(|q| matches!(
+                        q.status,
+                        QuestionStatus::Dismissed | QuestionStatus::Withdrawn
+                    ))),
                 "batch has no open question"
             );
             return self.question_batch(&run_id, batch_id);
@@ -3248,6 +3280,56 @@ impl Store {
             this.save()
         })?;
         self.question_batch(&run_id, batch_id)
+    }
+
+    /// Withdraw what `run_id` asked and still waits on, keeping the text.
+    /// Returns every targeted question as it now stands, so a saved answer
+    /// reaches the agent instead of being discarded.
+    pub fn withdraw_questions(
+        &mut self,
+        run_id: &str,
+        target: &WithdrawTarget,
+    ) -> Result<Vec<Question>> {
+        let ids = match target {
+            WithdrawTarget::Question(id) => {
+                anyhow::ensure!(
+                    self.question(id).is_some_and(|q| q.run_id == run_id),
+                    "run {run_id} has no question {id}"
+                );
+                vec![id.clone()]
+            }
+            WithdrawTarget::Batch(id) => {
+                self.question_batch(run_id, id)?.batch.question_ids.clone()
+            }
+        };
+        let waiting: Vec<_> = ids
+            .iter()
+            .filter(|id| {
+                self.question(id)
+                    .is_some_and(|q| q.status == QuestionStatus::Waiting)
+            })
+            .cloned()
+            .collect();
+        if !waiting.is_empty() {
+            self.transaction(|this| {
+                for question in &mut this.data.questions {
+                    if waiting.contains(&question.id) {
+                        question.status = QuestionStatus::Withdrawn;
+                    }
+                }
+                for batch in &mut this.data.question_batches {
+                    // A reviewed draft for the old version must be reviewed again.
+                    if batch.question_ids.iter().any(|id| waiting.contains(id)) {
+                        batch.version += 1;
+                    }
+                }
+                this.save()
+            })?;
+        }
+        Ok(ids
+            .iter()
+            .filter_map(|id| self.question(id).cloned())
+            .collect())
     }
 
     /// Mark a saved answer delivered once the agent's tool call has returned it.
@@ -4080,7 +4162,8 @@ impl Store {
             RemotePayload::Work { .. }
             | RemotePayload::Message { .. }
             | RemotePayload::Wait { .. }
-            | RemotePayload::CancelWait { .. } => {}
+            | RemotePayload::CancelWait { .. }
+            | RemotePayload::Withdraw { .. } => {}
             RemotePayload::Tool { request } => {
                 let request: crate::daemon::Request = serde_json::from_value(request.clone())?;
                 // The report handler saves this transport receipt in the same state
@@ -5114,6 +5197,51 @@ mod tests {
         assert_eq!(ranked, ["C", "B", "A"]);
         // The stored order is untouched, so a priority change keeps relative positions.
         assert_eq!(names(&project_order(&store)), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn withdrawal_closes_only_the_run_s_own_waiting_questions() {
+        let (_dir, mut s, run, view) = batch_fixture();
+        let batch = WithdrawTarget::Batch(view.batch.id.clone());
+        let single = s.ask_question(&run, "Ship it?", &[]).unwrap();
+        let target = WithdrawTarget::Question(single.id.clone());
+        assert!(s.withdraw_questions("run_other", &target).is_err());
+        assert!(s.withdraw_questions("run_other", &batch).is_err());
+
+        // The owner answered the first of the batch: that answer is returned.
+        s.answer_question_batch(&view.batch.id, batch_submission(&view))
+            .unwrap();
+        let settled = s.withdraw_questions(&run, &batch).unwrap();
+        assert_eq!(settled[0].status, QuestionStatus::AnswerSaved);
+        assert_eq!(settled[0].answer.as_deref(), Some("green"));
+        assert_eq!(settled[1].status, QuestionStatus::Withdrawn);
+        assert_eq!(settled[1].text, "Anything else?");
+        let version = s
+            .question_batch(&run, &view.batch.id)
+            .unwrap()
+            .batch
+            .version;
+        assert_eq!(s.withdraw_questions(&run, &batch).unwrap(), settled);
+        assert_eq!(
+            s.question_batch(&run, &view.batch.id)
+                .unwrap()
+                .batch
+                .version,
+            version
+        );
+
+        let mut late = batch_submission(&view);
+        late.request_id = "save-2".into();
+        late.answers[0].question_id = view.questions[1].id.clone();
+        let refused = s.answer_question_batch(&view.batch.id, late).unwrap_err();
+        assert!(refused.to_string().contains("withdrew"), "{refused}");
+
+        s.withdraw_questions(&run, &target).unwrap();
+        let refused = s.answer_question(&single.id, "yes").unwrap_err();
+        assert!(refused.to_string().contains("withdrew"), "{refused}");
+        let dismissed = s.dismiss_question(&single.id).unwrap();
+        assert_eq!(dismissed.status, QuestionStatus::Withdrawn);
+        assert_eq!(s.question(&single.id).unwrap().answer, None);
     }
 
     fn batch_fixture() -> (tempfile::TempDir, Store, String, QuestionBatchView) {

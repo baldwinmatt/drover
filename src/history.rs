@@ -633,6 +633,7 @@ fn label(event: &LedgerEvent) -> &'static str {
         "run_moved" => "Run moved into this workstream",
         "question_asked" => "Agent question asked",
         "question_dismissed" => "Question dismissed",
+        "question_withdrawn" => "Question withdrawn by the agent",
         "question_answered" => "Agent question answered",
         "answer_delivered" => "Answer delivered",
         "artifact_attached" => "Artifact attached",

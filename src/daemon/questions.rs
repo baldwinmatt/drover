@@ -68,7 +68,10 @@ impl Hub {
         let run_id = {
             let store = self.store.lock().unwrap();
             let question = store.question(id).context("unknown question")?;
-            if question.status == QuestionStatus::Dismissed {
+            if matches!(
+                question.status,
+                QuestionStatus::Dismissed | QuestionStatus::Withdrawn
+            ) {
                 return Ok(question.clone());
             }
             anyhow::ensure!(question.status.is_open(), "question was already delivered");

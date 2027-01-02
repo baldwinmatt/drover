@@ -1777,6 +1777,24 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::Withdraw { run_id, target } => {
+                let result = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .withdraw_questions(&run_id, &target);
+                match result {
+                    Ok(questions) => {
+                        self.answered.notify_waiters();
+                        Response::Questions {
+                            ok: true,
+                            batches: Vec::new(),
+                            questions,
+                        }
+                    }
+                    Err(e) => err(e),
+                }
+            }
             Request::AnswerQuestionBatch {
                 batch_id,
                 submission,

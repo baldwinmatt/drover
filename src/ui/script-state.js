@@ -203,7 +203,7 @@ const ago = (ms) => { const s = Math.max(0, (Date.now() - ms) / 1000); return s 
 const lnk = (s, label, readingKey) => `<a class="lnk" href="#${esc(s)}" data-sel="${esc(s)}"${readingKey?` data-reading-key="${esc(readingKey)}"`:''}>${esc(label)}</a>`;
 const STATUS = (r) => r.exited_ms ? 'Exited' : r.awaiting_owner && r.status === 'launching' ? 'Waiting for owner' : r.status === 'unknown' ? 'Launch outcome unknown' : r.status[0].toUpperCase() + r.status.slice(1);
 const dotOf = (r) => r.awaiting_owner && r.status === 'launching' ? 'waiting' : r.status;
-const QLABEL = { waiting: 'Waiting for owner', answer_saved: 'Answer saved', delivered: 'Delivered', dismissed: 'Dismissed' };
+const QLABEL = { waiting: 'Waiting for owner', answer_saved: 'Answer saved', delivered: 'Delivered', dismissed: 'Dismissed', withdrawn: 'Withdrawn by the agent' };
 
 // Tone defaults from the message prefix (first match wins); unlisted messages stay red, as before.
 // Red means broken and persists until settled; amber and blue are dismissible. The hint lives in
