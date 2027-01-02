@@ -690,9 +690,9 @@ impl Bridge {
                         target,
                     })
                     .await?;
-                Ok(withdrawal_result(serde_json::from_value(
-                    result["questions"].clone(),
-                )?)?)
+                let questions = serde_json::from_value(result["questions"].clone())?;
+                let (text, answered) = withdrawal_result(questions)?;
+                Ok((text, Some(answered)))
             }
             other => anyhow::bail!("unknown tool {other}"),
         }
@@ -735,7 +735,7 @@ impl Bridge {
 }
 
 /// The tool text for a withdrawal, and the saved answers it delivers.
-fn withdrawal_result(questions: Vec<Question>) -> Result<(String, Option<Vec<Question>>)> {
+fn withdrawal_result(questions: Vec<Question>) -> Result<(String, Vec<Question>)> {
     let withdrawn = questions
         .iter()
         .filter(|q| q.status == QuestionStatus::Withdrawn)
@@ -760,7 +760,7 @@ fn withdrawal_result(questions: Vec<Question>) -> Result<(String, Option<Vec<Que
     if dismissed > 0 {
         text += &format!(" The owner had already dismissed {dismissed}.");
     }
-    Ok((text, Some(answered)))
+    Ok((text, answered))
 }
 
 type Out = Arc<tokio::sync::Mutex<tokio::io::Stdout>>;
